@@ -1,0 +1,20 @@
+# colcon build artifacts
+pluto_ros2_package/build/
+pluto_ros2_package/install/
+pluto_ros2_package/log/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# flight logs
+logs/
+*.csv
+
+# editor
+.vscode/
+.idea/

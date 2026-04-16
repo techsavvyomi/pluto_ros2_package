@@ -7,6 +7,8 @@ MSP_ATTITUDE=108
 MSP_ALTITUDE=109
 MSP_ANALOG=110
 MSP_SET_RAW_RC=200
+MSP_PID=112
+MSP_SET_PID=202
 MSP_ACC_CALIBRATION=205
 MSP_MAG_CALIBRATION=206
 MSP_SET_MOTOR=214
@@ -30,8 +32,14 @@ alt = 0.0
 roll = 0
 pitch = 0
 yaw = 0
-battery = 0.0
-rssi = 0
+battery = 0.0     # volts (V1: vBatComp/1000, legacy: vbat/10)
+rssi = 0          # legacy only; V1 doesn't send it
+# ── Magis v2 INA219 BMS (MSP Protocol V1 enhanced) ──
+mamp_raw = 0      # instantaneous current draw (mA)
+mah_drawn = 0     # charge drawn since boot
+mah_remain = 0    # estimated charge remaining
+soc = 0           # state-of-charge percentage (0..100)
+auto_land_mode = 0  # 1 = firmware decided to auto-land
 acc_x = 0.0
 acc_y = 0.0
 acc_z = 0.0
@@ -67,27 +75,32 @@ class Protocol():
         self.bufferIndex += 1
         return val
 
+    def read16u(self):
+        lo = self.inputBuffer[self.bufferIndex] & 0xFF
+        hi = self.inputBuffer[self.bufferIndex + 1] & 0xFF
+        self.bufferIndex += 2
+        return lo | (hi << 8)
+
     def read16(self):
-        val1 = self.inputBuffer[self.bufferIndex] & 0xFF
-        self.bufferIndex += 1
-        val2 = (self.inputBuffer[self.bufferIndex] << 8)
-        self.bufferIndex += 1
-        return val1 + val2
+        v = self.read16u()
+        return v - 0x10000 if v >= 0x8000 else v
+
+    def read32u(self):
+        b0 = self.inputBuffer[self.bufferIndex] & 0xFF
+        b1 = self.inputBuffer[self.bufferIndex + 1] & 0xFF
+        b2 = self.inputBuffer[self.bufferIndex + 2] & 0xFF
+        b3 = self.inputBuffer[self.bufferIndex + 3] & 0xFF
+        self.bufferIndex += 4
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 
     def read32(self):
-        val1 = self.inputBuffer[self.bufferIndex] & 0xFF
-        self.bufferIndex += 1
-        val2 = (self.inputBuffer[self.bufferIndex] & 0xFF) << 8
-        self.bufferIndex += 1
-        val3 = (self.inputBuffer[self.bufferIndex] & 0xFF) << 16
-        self.bufferIndex += 1
-        val4 = (self.inputBuffer[self.bufferIndex] & 0xFF) << 24
-        self.bufferIndex += 1
-        return val1 + val2 + val3 + val4
+        v = self.read32u()
+        return v - 0x100000000 if v >= 0x80000000 else v
 
     def evaluateCommand(self, command):
         global roll, pitch, yaw, battery, rssi, acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z, mag_x, mag_y, mag_z, alt, rc_aux1, rc_aux2, rc_aux3, rc_aux4, rc_throttle, rc_pitch, rc_yaw, rc_roll
         global FC_versionMajor, FC_versionMinor, FC_versionPatchLevel, trim_roll, trim_pitch
+        global mamp_raw, mah_drawn, mah_remain, soc, auto_land_mode
     
         if command == MSP_FC_VERSION:
             FC_versionMajor = self.read8()
@@ -95,43 +108,56 @@ class Protocol():
             FC_versionPatchLevel = self.read8()
 
         elif command == MSP_RAW_IMU:
+            # MSP RAW_IMU returns 9× signed int16: accel, gyro, mag.
+            # Accel is raw (≈512 per g on Pluto); scaling to g done downstream.
+            # Gyro / 8 gives deg/s (MultiWii convention).
             acc_x = self.read16()
             acc_y = self.read16()
             acc_z = self.read16()
-
-            gyro_x = self.read16() / 8
-            gyro_y = self.read16() / 8
-            gyro_z = self.read16() / 8
-
-            mag_x = self.read16() / 3
-            mag_y = self.read16() / 3
-            mag_z = self.read16() / 3
+            gyro_x = self.read16() / 8.0
+            gyro_y = self.read16() / 8.0
+            gyro_z = self.read16() / 8.0
+            mag_x = self.read16()
+            mag_y = self.read16()
+            mag_z = self.read16()
 
         elif command == MSP_ATTITUDE:
-            roll = self.read16() / 10
-            pitch = self.read16() / 10
+            # roll/pitch: signed int16 decidegrees (−1800..1800). yaw: signed int16 degrees.
+            # Values stay raw here; dashboard divides roll/pitch by 10.
+            roll = self.read16()
+            pitch = self.read16()
             yaw = self.read16()
 
         elif command == MSP_ALTITUDE:
-            alt = (self.read32() / 10) - 0
-            
+            # Signed int32 in cm. Dashboard divides by 100 for m.
+            alt = self.read32()
+            # MSP spec also has int16 vario (cm/s) after alt; ignore for now.
+
         elif command == MSP_ANALOG:
-            battery = self.read8() / 10.0
-            rssi = self.read16()
+            # Magis v2 uses MSP Protocol Version 1 (enhanced, INA219 BMS):
+            #   uint16 vBatComp (mV)  · uint16 mAmpRaw (mA)
+            #   uint16 mAhDrawn       · uint16 mAhRemain
+            #   uint8  soc (%)        · uint8  autoLandMode
+            battery        = self.read16u() / 1000.0
+            mamp_raw       = self.read16u()
+            mah_drawn      = self.read16u()
+            mah_remain     = self.read16u()
+            soc            = self.read8()
+            auto_land_mode = self.read8()
 
         elif command == MSP_ACC_TRIM:
             trim_pitch = self.read16()
             trim_roll = self.read16()
 
         elif command == MSP_RC:
-            rc_roll = self.read16()
-            rc_pitch = self.read16()
-            rc_yaw = self.read16()
-            rc_throttle = self.read16()
-            rc_aux1 = self.read16()
-            rc_aux2 = self.read16()
-            rc_aux3 = self.read16()
-            rc_aux4 = self.read16()
+            rc_roll     = self.read16u()
+            rc_pitch    = self.read16u()
+            rc_yaw      = self.read16u()
+            rc_throttle = self.read16u()
+            rc_aux1     = self.read16u()
+            rc_aux2     = self.read16u()
+            rc_aux3     = self.read16u()
+            rc_aux4     = self.read16u()
 
         else:
             # Handle other cases here if needed
@@ -142,6 +168,11 @@ class Protocol():
         global roll, pitch, yaw, battery, rssi, acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z, mag_x, mag_y, mag_z, alt, rc_aux1, rc_aux2, rc_aux3, rc_aux4, rc_throttle, rc_pitch, rc_yaw, rc_roll
         global FC_versionMajor, FC_versionMinor, FC_versionPatchLevel, trim_roll, trim_pitch
         return roll, pitch, yaw, battery, rssi, acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z, mag_x, mag_y, mag_z, alt, rc_aux1, rc_aux2, rc_aux3, rc_aux4, rc_throttle, rc_pitch, rc_yaw, rc_roll
+
+    def returnBms(self):
+        """Magis v2 INA219 BMS: (current_ma, mah_drawn, mah_remain, soc, auto_land)."""
+        global mamp_raw, mah_drawn, mah_remain, soc, auto_land_mode
+        return mamp_raw, mah_drawn, mah_remain, soc, auto_land_mode
   
     def sendRequestMSP(self, data):
         writeSock(data)
@@ -222,3 +253,38 @@ class Protocol():
 
     def sendRequestMSP_EEPROM_WRITE(self):
         self.sendRequestMSP(self.createPacketMSP(MSP_EEPROM_WRITE, []))
+
+    def sendRequestMSP_ACC_CALIBRATION(self):
+        self.sendRequestMSP(self.createPacketMSP(MSP_ACC_CALIBRATION, []))
+
+    def sendRequestMSP_MAG_CALIBRATION(self):
+        self.sendRequestMSP(self.createPacketMSP(MSP_MAG_CALIBRATION, []))
+
+    def sendRequestMSP_SET_MOTOR(self, motors):
+        # MSP expects 8× uint16 (pad with 1000 for unused slots).
+        values = list(motors) + [1000] * (8 - len(motors))
+        payload = []
+        for v in values[:8]:
+            payload.append(v & 0xFF)
+            payload.append((v >> 8) & 0xFF)
+        self.sendRequestMSP(self.createPacketMSP(MSP_SET_MOTOR, payload))
+
+    def sendRequestMSP_SET_PID(self, pids):
+        """Write the 10× MSP PID table.
+
+        MultiWii PID layout (10 triples of [P, I, D] uint8, 30 bytes total):
+          0 ROLL  · 1 PITCH · 2 YAW · 3 ALT  · 4 POS · 5 POSR · 6 NAVR
+          7 LEVEL · 8 MAG   · 9 VEL
+
+        `pids` is a dict {'roll': {'p':int,'i':int,'d':int}, ...}. Missing axes
+        are left at 0/0/0 so you only overwrite what you care about. The
+        dashboard currently only exposes roll/pitch/yaw.
+        """
+        order = ['roll','pitch','yaw','alt','pos','posr','navr','level','mag','vel']
+        payload = []
+        for axis in order:
+            g = pids.get(axis, {})
+            payload.append(int(g.get('p', 0)) & 0xFF)
+            payload.append(int(g.get('i', 0)) & 0xFF)
+            payload.append(int(g.get('d', 0)) & 0xFF)
+        self.sendRequestMSP(self.createPacketMSP(MSP_SET_PID, payload))
